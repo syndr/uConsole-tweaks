@@ -90,10 +90,11 @@ Description: Small standalone tweaks for the ClockworkPi uConsole.
    * zmk-cursor-scroll - hold the gamepad Select key to make the trackball
      drive the scroll wheel instead of the cursor.
    * battery-gauge - uconsole-battery, a battery percentage for waybar that
-     shows the AXP223 fuel gauge while it is moving and falls back to a
-     voltage-based estimate when the gauge sticks (classically pinned at
-     100%). Includes uconsole-battery-calibrate to measure the pack's
-     internal resistance for the estimator.
+     shows the AXP223's own percentage (the BMC) while it is trustworthy and
+     falls back to a charge count / voltage-based estimate when the BMC sticks
+     (classically pinned at 100%) or is scaled for a different pack.
+     Includes uconsole-battery-calibrate to measure the pack's internal
+     resistance for the estimator.
    * keyd-uconsole - keyd config scoping to the ZMK keyboard sub-device and
      mapping Tab (hold) -> Super. Also enables the keyd virtual keyboard that
      zmk-cursor-scroll listens on.

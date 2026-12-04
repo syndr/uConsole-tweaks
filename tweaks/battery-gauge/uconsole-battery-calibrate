@@ -21,7 +21,8 @@ Requirements (checked before measuring):
     device alone. The tool warns if the idle current is noisy or already high.
   * The induced current step must be large enough to measure cleanly.
 
-Output is the suggested R_INTERNAL_OHMS value to set in uconsole-battery.
+Output is the suggested R_INTERNAL_OHMS value for uconsole-battery's config
+file (~/.config/uconsole-battery.conf).
 """
 
 import argparse
@@ -207,9 +208,11 @@ def main():
         print(f"  ! measured R={r:.3f} ohm is outside the plausible range "
               f"[{R_MIN}, {R_MAX}] — likely a bad run")
     print(f"\nSuggested R_INTERNAL_OHMS = {clamped:.3f}")
-    print("Set it near the top of /usr/local/bin/uconsole-battery, e.g.:")
-    print(f"    R_INTERNAL_OHMS = {clamped:.3f}")
-    print("(also update tweaks/battery-gauge/uconsole-battery in the repo so it survives reinstall)")
+    print("Put it in ~/.config/uconsole-battery.conf (or /etc/uconsole-battery.conf):")
+    print(f"    R_INTERNAL_OHMS={clamped:.3f}")
+    print("Note: uconsole-battery also learns the resistance passively from normal use,")
+    print("and that learned value takes precedence once it has enough load steps.")
+    print("`uconsole-battery --calibration` shows it (\"r\"), for comparison with this one.")
     return 0
 
 

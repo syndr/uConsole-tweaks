@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Battery gauge for the uConsole's AXP223 PMIC with a stuck-gauge fallback.
+"""Battery gauge for the uConsole, with a fallback for when the AXP223 PMIC's
+own percentage cannot be trusted. "BMC" below means the AXP223 and the
+percentage it reports; "gauge" means this script.
 
-The AXP223 has a real coulomb-counting fuel gauge, exported by the kernel as
+The BMC has a real coulomb-counting fuel gauge, exported by the kernel as
 /sys/class/power_supply/axp20x-battery/capacity, and when it works it is the
 best number available. But on these boards it periodically gets stuck — most
 often pinned at 100% while the pack is clearly discharging, sometimes frozen at
 some other value. upower, waybar's built-in `battery` module, hyprlock and
-swaync all trust it blindly, so a stuck gauge means no usable indicator and no
+swaync all trust it blindly, so a stuck BMC means no usable indicator and no
 low-battery warning before the hard cutoff around 3.2 V.
 
 The chip's voltage and current ADCs *are* reliable, so this script keeps an
@@ -16,27 +18,34 @@ independent voltage-based state-of-charge estimate running alongside:
        = V_terminal - I_charge    * R_internal   (remove IR rise under charge)
   SoC  = interpolate(OCV) against a Li-ion open-circuit-voltage curve
 
-and uses it to judge the kernel gauge:
+and uses it to judge the BMC:
 
   * healthy  -> display the kernel `capacity`
-  * stuck    -> display the voltage estimate until the gauge moves again
+  * stuck    -> display the fallback until the BMC moves again
 
 "Stuck" is decided from (a) the classic 100%-while-discharging signature,
 (b) a gross disagreement with the voltage estimate, or (c) the reading not
 changing while a meaningful amount of charge has flowed in or out. Once
-flagged, the gauge is trusted again only after it moves to a plausible value.
+flagged, the BMC is trusted again only after it moves to a plausible value.
 
-While the gauge is stuck the fallback is not the raw voltage estimate but a
-coulomb count anchored at the last trusted gauge value: last good percent
+While the BMC is stuck the fallback is not the raw voltage estimate but a
+coulomb count anchored at the last trusted BMC value: last good percent
 minus charge flowed since, over the pack capacity. That makes the switch-over
 seamless and keeps the fallback accurate for hours. The voltage estimate bounds
 it (re-anchor if they drift far apart) and takes over when there is no anchor
 (stuck since boot, or the count was lost across a suspend).
 
-Everything the healthy gauge teaches us is persisted in
+The BMC scales its percentage against the capacity it was configured with
+(the device tree's 6700 mAh). With a different pack fitted and
+PACK_CAPACITY_MAH set, its points are the wrong size: the capacity learned from
+it then contradicts the configured one by more than CAPACITY_MISMATCH_PCT. In
+that case the BMC percentage is neither displayed nor learned from; the
+coulomb count over the configured capacity is displayed instead.
+
+Everything the healthy BMC teaches us is persisted in
 $XDG_STATE_HOME/uconsole-battery/ and used from then on:
-  * pack capacity   - integrated current / gauge drop over a discharge session
-  * curve offsets   - gauge percent minus voltage estimate, per 5-point bin,
+  * pack capacity   - integrated current / BMC drop over a discharge session
+  * curve offsets   - BMC percent minus voltage estimate, per 5-point bin,
                       so the voltage estimate tracks this pack's real curve
   * internal R      - voltage sag / current step between consecutive samples,
                       replacing the hand-measured R_INTERNAL_OHMS
@@ -111,11 +120,12 @@ CRITICAL_PCT = 15
 # Pack capacity in mAh. None = read charge_full_design from sysfs (the stock
 # device-tree value, 6700 mAh for the stock 2x 18650 pack). Set this in the
 # config file if you have fitted different cells. A learned value (see
-# LEARN_CAPACITY) takes precedence over both once available.
+# LEARN_CAPACITY) takes precedence over both once available, unless it
+# contradicts a configured value (see CAPACITY_MISMATCH_PCT).
 PACK_CAPACITY_MAH = None
 PACK_CAPACITY_FALLBACK_MAH = 6700.0
 
-# Stuck-gauge rules. The gauge is flagged stuck when ANY of these trips:
+# Stuck-BMC rules. The BMC is flagged stuck when ANY of these trips:
 #  - it reads 100 while Discharging and the voltage estimate is below this:
 STUCK_FULL_MAX_EST_PCT = 85.0
 #  - it disagrees with the voltage estimate by more than this many points:
@@ -123,7 +133,7 @@ STUCK_DISAGREE_PCT = 25.0
 #  - it has not changed while at least this much of the pack (percent of
 #    the pack capacity) has flowed in or out since it last changed:
 STUCK_NO_MOVE_PCT = 4.0
-# A flagged gauge is trusted again only when it moves to a new value, in the
+# A flagged BMC is trusted again only when it moves to a new value, in the
 # direction the status implies, within this many points of the estimate:
 RECOVER_AGREE_PCT = 12.0
 # Cap on the time step used when integrating current across runs, so a suspend
@@ -135,11 +145,11 @@ MAX_SAMPLE_GAP_S = 300.0
 # the remaining-time figure divides by. Longer = steadier but slower to follow
 # a change in load.
 RUNTIME_TAU_S = 300.0
-# While the gauge is healthy the estimate uses the gauge's own scale: mAh of
-# measured flow per point the gauge moved, averaged over recent moves (EMA
+# While the BMC is healthy the estimate uses the BMC's own scale: mAh of
+# measured flow per point the BMC moved, averaged over recent moves (EMA
 # weight of the newest move). This is immune to a wrong PACK_CAPACITY_MAH and
-# to whatever capacity the AXP223 scales its percent against. The capacity
-# figure is only used before the first move and while the gauge is stuck.
+# to whatever capacity the BMC scales its percent against. The capacity
+# figure is only used before the first move and while the BMC is not trusted.
 RATE_ALPHA = 0.4
 # Don't show a remaining-time figure until this many seconds of samples have
 # been averaged since the charge/discharge status last changed.
@@ -148,24 +158,35 @@ RUNTIME_MIN_SPAN_S = 60.0
 # charge makes the simple current-based figure meaningless up there.
 TIME_TO_FULL_MAX_PCT = 90.0
 
-# Learn the effective pack capacity from discharge sessions (gauge drop vs
+# Learn the effective pack capacity from discharge sessions (BMC drop vs
 # integrated current) and persist it in $XDG_STATE_HOME/uconsole-battery/.
+# Strictly this measures mAh per 100 BMC points, i.e. the BMC's scale.
 LEARN_CAPACITY = True
-# Minimum gauge drop (points) within one uninterrupted, healthy-gauge
+# Minimum BMC drop (points) within one uninterrupted, healthy-BMC
 # discharge session before a learned value is written.
 LEARN_MIN_DROP_PCT = 30.0
+# If PACK_CAPACITY_MAH is configured and the learned capacity differs from it
+# by more than this many percent, the BMC is counting against the wrong pack
+# size (it is set up for the device tree's capacity, not the fitted cells).
+# The configured value is then used, the learned one only reported, and the
+# BMC percentage is replaced by the coulomb count over the configured capacity.
+CAPACITY_MISMATCH_PCT = 25.0
+# Plausibility window for a learned capacity, as multiples of the smaller /
+# larger of the reference and device-tree capacities. Wide on purpose: a
+# mis-scaled BMC has to stay measurable.
+LEARN_CAP_MIN_X, LEARN_CAP_MAX_X = 0.25, 2.0
 
-# Coulomb-count fallback: while the gauge is stuck, display the last trusted
-# gauge value minus charge flowed since. If that drifts further than this many
+# Coulomb-count fallback: while the BMC is not trusted, display the last trusted
+# BMC value minus charge flowed since. If that drifts further than this many
 # points from the voltage estimate, re-anchor on the estimate.
 CC_REANCHOR_PCT = 15.0
 
-# Learn per-level offsets between the healthy gauge and the voltage estimate
+# Learn per-level offsets between the healthy BMC and the voltage estimate
 # (5-point bins of the estimate) and apply them to the estimate thereafter.
 LEARN_CURVE = True
 # Samples a bin needs before its offset is trusted (one sample per run).
 CAL_MIN_SAMPLES = 20
-# Clamp on the applied offset, so a misbehaving gauge can't drag the yardstick.
+# Clamp on the applied offset, so a misbehaving BMC can't drag the yardstick.
 CAL_MAX_OFFSET_PCT = 15.0
 
 # Learn the pack's internal resistance from consecutive discharging samples
@@ -180,7 +201,7 @@ R_LEARN_MIN_SAMPLES = 10
 # {status}. E.g. "{pct}% {volt:.2f}V" to show the voltage next to the percent.
 TEXT_FORMAT = "{pct}%"
 
-# Always display the voltage estimate (ignore the gauge). Mostly for debugging.
+# Always display the voltage estimate (ignore the BMC). Mostly for debugging.
 FORCE_VOLTAGE = False
 
 # Keys the config file may override, with the type to coerce the value to.
@@ -203,6 +224,7 @@ CONFIG_TYPES = {
     "TIME_TO_FULL_MAX_PCT": float,
     "LEARN_CAPACITY": bool,
     "LEARN_MIN_DROP_PCT": float,
+    "CAPACITY_MISMATCH_PCT": float,
     "CC_REANCHOR_PCT": float,
     "LEARN_CURVE": bool,
     "CAL_MIN_SAMPLES": int,
@@ -460,9 +482,10 @@ def trusted_bins(cal):
     return sorted(out)
 
 
-def curve_offset(cal, est_raw):
-    """Offset (points) to add to the raw voltage estimate at this level."""
-    if not LEARN_CURVE:
+def curve_offset(cal, est_raw, mis_scaled=False):
+    """Offset (points) to add to the raw voltage estimate at this level.
+    Zero while the BMC is mis-scaled: the offsets were learned against it."""
+    if not LEARN_CURVE or mis_scaled:
         return 0.0
     bins = trusted_bins(cal)
     if not bins:
@@ -517,10 +540,10 @@ def integrate_step(state, current, now):
     return min(gap, MAX_SAMPLE_GAP_S), gap > MAX_SAMPLE_GAP_S, (abs(current) + i_prev) / 2.0
 
 
-# --- stuck-gauge assessment --------------------------------------------------
+# --- stuck-BMC assessment ----------------------------------------------------
 
 def assess_gauge(state, raw, status, est_pct, now, pack_mah, flow_inc, gap_exceeded=False):
-    """Decide whether the kernel gauge is stuck. Updates `state`; returns
+    """Decide whether the BMC percentage is stuck. Updates `state`; returns
     (stuck, reasons)."""
     reasons = []
     prev_raw = state.get("raw")
@@ -543,8 +566,8 @@ def assess_gauge(state, raw, status, est_pct, now, pack_mah, flow_inc, gap_excee
         reasons.append("kernel capacity unreadable")
     else:
         if changed:
-            # Flow that accumulated while the gauge sat at prev_raw, and how
-            # far it then moved: the gauge's own mAh-per-point scale.
+            # Flow that accumulated while the BMC sat at prev_raw, and how
+            # far it then moved: the BMC's own mAh-per-point scale.
             state["last_move_flow_mah"] = flow
             state["last_move_pts"] = raw - prev_raw
             state["last_move_gap"] = bool(state.get("flow_gap"))
@@ -553,7 +576,7 @@ def assess_gauge(state, raw, status, est_pct, now, pack_mah, flow_inc, gap_excee
             state["raw_changed_ts"] = now
             state["flow_gap"] = False
 
-        # Recovery: the gauge moved, in a sensible direction, to a value that
+        # Recovery: the BMC moved, in a sensible direction, to a value that
         # agrees with the estimate.
         if stuck and changed:
             direction_ok = (
@@ -565,10 +588,10 @@ def assess_gauge(state, raw, status, est_pct, now, pack_mah, flow_inc, gap_excee
                 stuck = False
                 reasons.append(f"recovered: moved {prev_raw}->{raw}, ref {ref_pct:.0f}")
 
-        # The charger reporting Full while the gauge reads full corroborates it.
+        # The charger reporting Full while the BMC reads full corroborates it.
         if stuck and status == "Full" and raw >= 99:
             stuck = False
-            reasons.append("charger reports Full with gauge at full")
+            reasons.append("charger reports Full with BMC at full")
 
         if raw == 100 and status == "Discharging" and est_pct < STUCK_FULL_MAX_EST_PCT:
             stuck = True
@@ -647,7 +670,7 @@ def track_session(state, status, raw, stuck, dt, gap_exceeded, i_avg, flow_inc, 
         state["ema_span_s"] = 0.0
         notes.append("sample gap exceeded; runtime average reset")
 
-    # Gauge scale from this move: mAh that flowed while it sat, per point moved.
+    # BMC scale from this move: mAh that flowed while it sat, per point moved.
     if (state.get("moved") and gauge_ok and not state.get("last_move_gap")
             and kind in ("discharging", "charging")):
         pts = state.get("last_move_pts")
@@ -659,7 +682,7 @@ def track_session(state, status, raw, stuck, dt, gap_exceeded, i_avg, flow_inc, 
             moves = state.get("rate_moves") if is_num(state.get("rate_moves")) else 0
             state["mah_per_pt"] = inst if not is_num(prev) else prev + RATE_ALPHA * (inst - prev)
             state["rate_moves"] = moves + 1
-            notes.append(f"gauge moved {pts:+d} on {mah:.0f} mAh -> {state['mah_per_pt']:.1f} mAh/pt")
+            notes.append(f"BMC moved {pts:+d} on {mah:.0f} mAh -> {state['mah_per_pt']:.1f} mAh/pt")
     if not gauge_ok:
         state["mah_per_pt"] = None
         state["rate_moves"] = 0
@@ -747,7 +770,36 @@ def learn_calibration(cal, state, kind, raw, stuck, est_raw, voltage, current, d
     return changed, notes
 
 
-def update_learned(state, raw, learned, pack_ref, now):
+def capacity_mismatch(learned):
+    """Fractional difference (learned / configured - 1) when the learned,
+    BMC-scale capacity contradicts a configured PACK_CAPACITY_MAH by more than
+    CAPACITY_MISMATCH_PCT; None when there is no such contradiction."""
+    if not learned or not is_num(PACK_CAPACITY_MAH) or PACK_CAPACITY_MAH <= 0:
+        return None
+    cap = learned.get("capacity_mah")
+    if not is_num(cap) or cap <= 0:
+        return None
+    diff = cap / PACK_CAPACITY_MAH - 1.0
+    return diff if abs(diff) * 100.0 > CAPACITY_MISMATCH_PCT else None
+
+
+def capacity_status(learned):
+    """One-line description of what is being done with the learned capacity."""
+    if not LEARN_CAPACITY:
+        return "capacity learning disabled (LEARN_CAPACITY=false)"
+    if not learned:
+        return "nothing learned yet"
+    diff = capacity_mismatch(learned)
+    if diff is None:
+        return f"learned {learned['capacity_mah']:.0f} mAh in use"
+    return (f"learned {learned['capacity_mah']:.0f} mAh not used: differs by "
+            f"{abs(diff) * 100:.0f}% from configured PACK_CAPACITY_MAH "
+            f"{PACK_CAPACITY_MAH:.0f} (limit {CAPACITY_MISMATCH_PCT:.0f}%), so the BMC is "
+            f"counting against the wrong pack size; BMC percentage replaced by a "
+            f"charge count over the configured capacity")
+
+
+def update_learned(state, raw, learned, pack_ref, design_mah, now):
     """Write a learned capacity when the current session has seen enough drop.
     Returns the (possibly new) learned record."""
     if not LEARN_CAPACITY or not state.get("sess_valid") or raw is None:
@@ -760,7 +812,10 @@ def update_learned(state, raw, learned, pack_ref, now):
     if drop < LEARN_MIN_DROP_PCT:
         return learned
     cap = flow / drop * 100.0
-    if not (0.5 * pack_ref <= cap <= 1.5 * pack_ref):
+    # Bounded by both the reference and the device-tree capacity: the BMC
+    # counts against the latter, whatever cells are fitted.
+    refs = [pack_ref] + ([design_mah] if is_num(design_mah) and design_mah > 0 else [])
+    if not (LEARN_CAP_MIN_X * min(refs) <= cap <= LEARN_CAP_MAX_X * max(refs)):
         return learned
     rec = {
         "capacity_mah": round(cap, 1),
@@ -795,12 +850,18 @@ def estimate(force_voltage=False, debug=False):
     # Reference capacity: config, else device tree, else fallback.
     pack_ref = PACK_CAPACITY_MAH
     pack_source = "configured"
+    cfd = read_int(path, "charge_full_design")
+    design_mah = cfd / 1000.0 if cfd else None
     if pack_ref is None:
-        cfd = read_int(path, "charge_full_design")
-        pack_ref = cfd / 1000.0 if cfd else PACK_CAPACITY_FALLBACK_MAH
-        pack_source = "device tree" if cfd else "default"
+        pack_ref = design_mah if design_mah else PACK_CAPACITY_FALLBACK_MAH
+        pack_source = "device tree" if design_mah else "default"
     learned = load_learned() if LEARN_CAPACITY else None
-    pack_mah = learned["capacity_mah"] if learned else pack_ref
+    # A learned capacity far from the configured one means the BMC's points are
+    # the wrong size for this pack: keep the configured value and stop trusting
+    # the BMC percentage (display, curve learning).
+    mismatch = capacity_mismatch(learned)
+    mis_scaled = mismatch is not None
+    pack_mah = learned["capacity_mah"] if (learned and not mis_scaled) else pack_ref
 
     cal = load_calibration()
     r_learned, r_n = learned_r(cal)
@@ -817,7 +878,7 @@ def estimate(force_voltage=False, debug=False):
     debug_log(debug, f"state in:  {state}")
     now = time.time()
     est_raw = interpolate_soc(ocv)
-    offset = curve_offset(cal, est_raw)
+    offset = curve_offset(cal, est_raw, mis_scaled)
     est = smooth(state, max(0.0, min(100.0, est_raw + offset)))
     dt, gap_exceeded, i_avg = integrate_step(state, current, now)
     last_i = state.get("last_current")
@@ -827,12 +888,19 @@ def estimate(force_voltage=False, debug=False):
                                   gap_exceeded)
     notes = track_session(state, status, raw_capacity, stuck, dt, gap_exceeded, i_avg, flow_inc, now,
                           voltage)
-    learned = update_learned(state, raw_capacity, learned, pack_ref, now)
-    if learned:
+    # The session tracker and capacity learner keep the plain stuck flag: they
+    # go on measuring the BMC's scale even when that scale is not used.
+    learned = update_learned(state, raw_capacity, learned, pack_ref, design_mah, now)
+    if learned and capacity_mismatch(learned) is None:
         pack_mah, pack_source = learned["capacity_mah"], "learned"
-    notes += track_anchor(state, raw_capacity, stuck, status, est, i_signed, dt, gap_exceeded, pack_mah)
+    untrusted = stuck or mis_scaled
+    if mis_scaled:
+        notes.append(capacity_status(learned))
+    notes += track_anchor(state, raw_capacity, untrusted, status, est, i_signed, dt, gap_exceeded,
+                          pack_mah)
     cal_changed, cal_notes = learn_calibration(cal, state, state.get("status_kind"), raw_capacity,
-                                               stuck, est_raw, voltage, current, dt, gap_exceeded, now)
+                                               untrusted, est_raw, voltage, current, dt,
+                                               gap_exceeded, now)
     notes += cal_notes
     if cal_changed:
         write_json(calibration_path(), cal)
@@ -842,18 +910,18 @@ def estimate(force_voltage=False, debug=False):
     debug_log(debug, f"pack {pack_mah:.0f} mAh ({pack_source}); R {r_used:.4f} ({r_source}, n={r_n}); "
                      f"raw {raw_capacity}; est {est:.1f} (raw {est_raw:.1f} offset {offset:+.1f}); "
                      f"cc {state.get('cc_pct'):.1f} ({state.get('anchor_src')}); "
-                     f"stuck={stuck} {'; '.join(reasons + notes)}")
+                     f"stuck={stuck} mis_scaled={mis_scaled} {'; '.join(reasons + notes)}")
 
     use_voltage = force_voltage or FORCE_VOLTAGE
     cc_pct = state.get("cc_pct")
     # A full pack sitting on the charger reads ~100 regardless of curve noise.
     if status == "Full":
         pct = 100.0
-        source = "gauge" if not stuck else "coulomb"
+        source = "gauge" if not untrusted else "coulomb"
     elif use_voltage:
         pct = est
         source = "voltage"
-    elif stuck:
+    elif untrusted:
         pct = cc_pct if is_num(cc_pct) else est
         source = "coulomb" if state.get("anchor_src") == "gauge" else "coulomb-voltage"
     else:
@@ -874,7 +942,8 @@ def estimate(force_voltage=False, debug=False):
     remaining_kind = None
     remaining_basis = None
     mah_per_pt = state.get("mah_per_pt")
-    if is_num(mah_per_pt) and not stuck:
+    if is_num(mah_per_pt) and not untrusted:
+        # Only valid while the displayed percentage is the BMC's own.
         per_pt, remaining_basis = mah_per_pt, "gauge rate"
     else:
         per_pt, remaining_basis = pack_mah / 100.0, "capacity"
@@ -897,6 +966,8 @@ def estimate(force_voltage=False, debug=False):
         "estimate": est_int,
         "raw_capacity": raw_capacity,
         "stuck": stuck,
+        "mis_scaled": mis_scaled,
+        "mismatch": mismatch,
         "forced": bool(force_voltage or FORCE_VOLTAGE),
         "source": source,
         "anchor_pct": state.get("anchor_pct"),
@@ -969,17 +1040,22 @@ def tooltip(st):
     raw = st["raw_capacity"]
     raw_txt = f"{raw}%" if raw is not None else "unreadable"
     if st["source"] == "gauge":
-        lines.append(f"Source: AXP223 gauge (voltage estimate {st['estimate']}%)")
+        lines.append(f"Source: BMC (voltage estimate {st['estimate']}%)")
     elif st["source"] == "voltage" and not st["stuck"]:
-        lines.append(f"Source: voltage estimate (forced; AXP223 gauge {raw_txt})")
+        lines.append(f"Source: voltage estimate (forced; BMC {raw_txt})")
     elif st["source"] == "voltage":
-        lines.append(f"Source: voltage estimate — AXP223 gauge stuck at {raw_txt}")
+        lines.append(f"Source: voltage estimate — BMC stuck at {raw_txt}")
+    elif st["mis_scaled"]:
+        bmc_rate = st["learned"]["capacity_mah"] / 100.0
+        lines.append(f"Source: charge count over {st['pack_mah']:.0f} mAh "
+                     f"(voltage est {st['estimate']}%) — BMC (reads {raw_txt}) moves "
+                     f"{bmc_rate:.0f} mAh/pt, expected {st['pack_mah'] / 100.0:.0f} for this pack")
     elif st["source"] == "coulomb":
-        lines.append(f"Source: charge count from last good gauge {st['anchor_pct']}% "
-                     f"(voltage est {st['estimate']}%) — AXP223 stuck at {raw_txt}")
+        lines.append(f"Source: charge count from last good BMC {st['anchor_pct']}% "
+                     f"(voltage est {st['estimate']}%) — BMC stuck at {raw_txt}")
     else:
         lines.append(f"Source: charge count from voltage est {st['anchor_pct']}% "
-                     f"(now {st['estimate']}%) — AXP223 stuck at {raw_txt}")
+                     f"(now {st['estimate']}%) — BMC stuck at {raw_txt}")
 
     if st["status_for_s"] is not None:
         label = {"discharging": "On battery", "charging": "Charging for"}.get(st["kind"], "On charger")
@@ -989,7 +1065,7 @@ def tooltip(st):
         if st["remaining_s"] is not None:
             avg_w = st["avg_current"] * st["voltage"]
             if st["remaining_basis"] == "gauge rate":
-                basis = f"gauge rate {st['mah_per_pt']:.0f} mAh/pt over {st['rate_moves']} moves"
+                basis = f"BMC rate {st['mah_per_pt']:.0f} mAh/pt over {st['rate_moves']} moves"
             else:
                 basis = "from pack capacity"
             label = "Remaining" if st["remaining_kind"] == "remaining" else "Full in"
@@ -1011,6 +1087,10 @@ def tooltip(st):
     if st["pack_source"] == "learned" and st["learned"]:
         day = time.strftime("%Y-%m-%d", time.localtime(st["learned"].get("updated_ts", 0)))
         pack += f" {day} from {st['learned'].get('drop_pct', 0):.0f}% drop"
+    elif st["mis_scaled"]:
+        day = time.strftime("%Y-%m-%d", time.localtime(st["learned"].get("updated_ts", 0)))
+        pack += (f"; BMC measures as {st['learned']['capacity_mah']:.0f} mAh, learned {day} — "
+                 f"not used, differs by {abs(st['mismatch']) * 100:.0f}%")
     pack += ")"
     if st["kind"] == "discharging" and st["sess_valid"] and is_num(st["sess_start_pct"]):
         pack += f"; learning since {st['sess_start_pct']}%"
@@ -1028,9 +1108,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--percent", action="store_true", help="print integer percent only")
-    g.add_argument("--text", action="store_true", help="print '<pct>% (<state>[, ~<time> left])'")
+    g.add_argument("--text", action="store_true", help="print '<pct>%% (<state>[, ~<time> left])'")
     ap.add_argument("--force-voltage", action="store_true",
-                    help="always display the voltage estimate, ignoring the kernel gauge")
+                    help="always display the voltage estimate, ignoring the BMC percentage")
     ap.add_argument("--calibration", action="store_true",
                     help="print the learned capacity, curve offsets and resistance as JSON")
     ap.add_argument("--debug", action="store_true",
@@ -1040,8 +1120,10 @@ def main():
     load_config(debug=args.debug)
     if args.calibration:
         cal = load_calibration()
+        learned = load_learned()
         print(json.dumps({
-            "capacity": load_learned(),
+            "capacity": learned,
+            "capacity_status": capacity_status(learned),
             "curve": cal.get("curve"),
             "trusted_bins": trusted_bins(cal),
             "r": cal.get("r"),
@@ -1066,7 +1148,12 @@ def main():
         print(f"{st['percent']}% ({st['status'].lower()}{extra})")
     else:
         cls = css_class(st)
-        classes = [cls, "gauge-stuck"] if st["stuck"] else cls
+        # bmc-mismatch is a standing condition, not a fault to flag like a
+        # stuck BMC, so it replaces gauge-stuck rather than adding to it.
+        if st["mis_scaled"]:
+            classes = [cls, "bmc-mismatch"]
+        else:
+            classes = [cls, "gauge-stuck"] if st["stuck"] else cls
         print(json.dumps({
             "text": bar_text(st),
             "alt": cls,  # waybar selects format-icons by `alt`; `class` drives CSS
