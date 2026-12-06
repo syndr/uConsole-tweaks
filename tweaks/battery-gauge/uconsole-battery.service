@@ -1,0 +1,25 @@
+[Unit]
+Description=uConsole battery sampler (learns the pack; feeds the uconsole-battery widget)
+Documentation=file:///usr/share/doc/uconsole-tweaks/uconsole-battery.conf.example
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/uconsole-battery --daemon
+Restart=on-failure
+RestartSec=5
+Nice=10
+# /var/lib/uconsole-battery (learned data, state) and /run/uconsole-battery
+# (status.json for the widget).
+StateDirectory=uconsole-battery
+StateDirectoryMode=0755
+RuntimeDirectory=uconsole-battery
+RuntimeDirectoryMode=0755
+# Read-only access to /home is for the one-time import of the learned data
+# that versions before 0.7.0 kept in ~/.local/state/uconsole-battery/.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

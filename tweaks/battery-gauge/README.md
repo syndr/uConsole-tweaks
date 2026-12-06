@@ -141,9 +141,9 @@ of phantom charge flow.
 The tooltip also carries:
 
 - **On battery / Charging for** — how long the current charge status has held.
-  The runtime state is wiped at reboot, so on the first run after boot the
-  status is assumed to have held since the kernel came up (marked "since
-  boot"). Suspend time counts, as it should for a wall-clock figure.
+  With the service the state survives reboots; without it the runtime state
+  is wiped at reboot, so on the first run after boot the status is assumed to
+  have held since the kernel came up (marked "since boot"). Suspend time counts, as it should for a wall-clock figure.
 - **Remaining / Full in** — remaining charge divided by a moving average of
   the measured current with a `RUNTIME_TAU_S` (300 s) time constant, so a
   brief load spike doesn't swing it by an hour. Remaining charge is measured
@@ -232,6 +232,75 @@ so the BMC is trusted until the first learning session completes. Everything
 else that reads the kernel `capacity` (upower, hyprlock) is still wrong in
 this situation; fixing that needs the device tree's capacity changed.
 
+## The battery service and the 3.2 V scale
+
+From 0.7.0 a root service, `uconsole-battery.service` (`uconsole-battery
+--daemon`), does all the sampling and learning. The widget only reads what the
+service publishes, so learning happens whenever the system is up (TTY, login
+screen, no waybar), and nothing is lost at a reboot or a brownout.
+
+- **Sampling:** every `SAMPLE_S` (10 s), in memory. Each sample runs the same
+  estimate as before and is published to `/run/uconsole-battery/status.json`
+  for the widget.
+- **Persisting:** `/var/lib/uconsole-battery/state.json` is written on any
+  charge-status change, every `PERSIST_S` (60 s) otherwise, and at shutdown.
+  The udev rule `90-uconsole-battery.rules` sends the service `SIGUSR1` on
+  every power-supply change, so a plug-in or unplug is written at once.
+- **Data:** all of it lives in `/var/lib/uconsole-battery/`, as JSON with a
+  `"version"` field: `state.json`, `calibration.json` (curve offsets,
+  resistance, system draw ratio), `capacity.json` (BMC-scale capacity) and
+  `cycles.jsonl` (one line per discharge cycle, append-only). On first start
+  the service imports `calibration.json` and `capacity.json` from the most
+  recently updated `~/.local/state/uconsole-battery/` (where versions before
+  0.7.0 kept them); after that the old files can be deleted.
+- **Without the service** (stopped, or the script run from a checkout) the
+  widget computes on its own, as before, with runtime state in
+  `$XDG_RUNTIME_DIR`. It reads the learned data but never writes it, and the
+  tooltip says `battery service not running: not learning`.
+
+**The scale.** The board browns out at about **3.2 V** terminal voltage. That
+is not the AXP223's own power-off (register 0x31 is set to 2.9 V on the
+uConsole) but something downstream, so under heavier load it arrives with more
+charge left. The displayed percentage therefore runs from 100 at full to **0
+where the terminal would reach `CUTOFF_V` at the typical load**:
+
+```
+OCV_cut = CUTOFF_V + I_typ * R          (I_typ: 1-hour average discharge current)
+cut     = SoC(OCV_cut) on the curve     (~1-3% of the cells on a CM5)
+shown   = (native - cut) / (100 - cut)  (native: BMC %, charge count or estimate)
+```
+
+`I_typ` is a long-run (`LONG_TAU_S`, 1 h) average of the discharge current,
+kept across charges and reboots, so the 0% point doesn't jump with every load
+spike. Until it exists `I_TYP_DEFAULT_A` (1.4 A) is assumed.
+
+**Usable capacity, learned across cycles.** The service counts the charge
+drawn since the charger last reported `Full` (partial recharges count back
+down, and time powered off adds nothing). A discharge cycle is logged to
+`cycles.jsonl` when it ends:
+
+| End | How it's detected | Usable capacity logged | Weight |
+| --- | --- | --- | --- |
+| Brownout at the cutoff | at the next start: the previous boot ended unclean while discharging, last voltage ≤ `CUTOFF_V + CUT_MARGIN_V` (3.35 V) | drawn since full + the unwritten tail (≤ 60 s) | 1 |
+| Clean low-battery shutdown | service stopped while discharging at ≤ 10% | drawn + what the voltage says was left | 0.5 |
+| Plug-in after a deep discharge | charging starts after ≥ `CYCLE_MIN_DEPTH_PCT` (50%) drawn since full | drawn + what the voltage says was left | depth × 0.5 |
+
+The usable capacity is the weighted mean of the last `USABLE_CYCLES` (10)
+discharges, after dropping any more than `USABLE_OUTLIER_FRAC` (20%) from their
+median. It's used once one brownout cycle, or a total weight of 1.5, is in.
+From then on the percentage is the count since full over that capacity, as
+long as it stays within `CC_REANCHOR_PCT` of the native figure. Before that the
+usable capacity is estimated from the pack capacity and the cutoff point.
+`--calibration` shows the learned value and the last five cycles; `--details`
+shows the scale and the count.
+
+**Remaining time** is the usable charge left divided by an equal blend of the
+5-minute and the 1-hour average current. When the current load alone would
+give a different answer by 10 minutes or more, the tooltip shows that too:
+`~3h 40m left  (~2h 10m at this load)`.
+
+Not counted: draw during boot before the service starts (~30 s, ~10 mAh).
+
 ### Bar text
 
 `TEXT_FORMAT` (default `{pct}%`) is a Python `str.format` string with fields
@@ -247,18 +316,33 @@ Output modes:
 | `uconsole-battery --percent` | just the integer, e.g. `27` |
 | `uconsole-battery --text` | `27% (discharging, ~1h 05m left)` |
 | `uconsole-battery --force-voltage` | always display the voltage estimate (the original behaviour) |
-| `uconsole-battery --calibration` | learned capacity, curve offsets, resistance and system draw ratio as JSON |
-| `uconsole-battery --debug` | additionally log config overrides, state and the stuck decision to stderr |
+| `uconsole-battery --details` | the full description: voltage, current, source, scale, usable capacity, pack, calibration, CPU |
+| `uconsole-battery --calibration` | everything learned (capacity, curve offsets, resistance, system draw ratio, usable capacity, recent cycles) as JSON |
+| `uconsole-battery --debug` | additionally log config overrides, state and the stuck decision to stderr (the service's notes when it is running) |
+| `uconsole-battery --daemon` | run the sampler service (root; started by `uconsole-battery.service`) |
 
-The tooltip always shows the raw voltage/current, which source is in use, and
-the other number — `Source: BMC (voltage estimate 68%)` when healthy,
-`Source: charge count from last good BMC 100% (voltage est 87%) — BMC stuck at
-100%` when not.
+**The tooltip** sticks to live figures for using the device, one line each
+with a Nerd Font glyph:
+
+```
+󰁾  52%  on battery 1h 12m
+󰔟  ~3h 40m left  (~2h 10m at this load)
+󰉁  5.4 W  3.78 V  -1.42 A
+󰻠  Balanced (schedutil) — automatic (on AC)
+uconsole-battery --details
+```
+
+While charging, the second and third lines become time to full and the charger
+estimate (`󰚥  ~8.3 W in  (3.2 W to pack, ~5.1 W system)`). Warnings appear only
+when they apply: service not running, BMC stuck, or a key in the user config
+that only `/etc` may set. Everything else (source, voltage estimate, scale,
+capacity, calibration) is in `uconsole-battery --details`.
 
 ## Wiring it into waybar
 
-The deb ships only the script — waybar config is yours/ML4W-managed, so wire it
-up manually. See [`waybar-custom-uconsole-battery.jsonc`](waybar-custom-uconsole-battery.jsonc):
+The deb ships the script and the service — waybar config is yours/ML4W-managed,
+so wire it up manually. Reading the service's figures is cheap, so an
+`interval` of 10 s (the service's sampling interval) is reasonable. See [`waybar-custom-uconsole-battery.jsonc`](waybar-custom-uconsole-battery.jsonc):
 
 1. In your active config (`~/.config/waybar/config` →
    `~/.config/waybar/configs/<name>`), replace `"battery"` in the `modules-*`
@@ -387,8 +471,12 @@ Package defaults are constants at the top of the script. **Device-specific
 values do not belong there** — put them in a config file instead, so they
 survive reinstall and aren't baked into the package:
 
-- `/etc/uconsole-battery.conf` (system-wide), then
-- `~/.config/uconsole-battery.conf` (`$XDG_CONFIG_HOME`), which wins.
+- `/etc/uconsole-battery.conf`: every key. The service reads only this file.
+- `~/.config/uconsole-battery.conf` (`$XDG_CONFIG_HOME`): only how the widget
+  shows things (`TEXT_FORMAT`, `WARNING_PCT`, `CRITICAL_PCT`,
+  `WAYBAR_SIGNAL`), which win over `/etc`. Any other key there is ignored, and
+  the tooltip names it. **Before 0.7.0 every key could go in the user file:
+  move pack values such as `PACK_CAPACITY_MAH` to `/etc`.**
 
 Format is `KEY=VALUE`, one per line, `#` comments. Every key is documented in
 [`uconsole-battery.conf.example`](uconsole-battery.conf.example) (installed to
@@ -420,6 +508,12 @@ overrides were applied.
 | `FORCE_VOLTAGE` | `true` to always display the estimate. Default `false`. |
 | `BATTERY_NAME` | Preferred power-supply name. Default `axp20x-battery`; falls back to the first `Battery`-type supply. |
 | `WARNING_PCT` / `CRITICAL_PCT` | waybar state thresholds. Defaults `30` / `15`. |
+| `CUTOFF_V` | Terminal voltage where the board browns out; 0% of the displayed scale. Default `3.2`. |
+| `I_TYP_DEFAULT_A` / `LONG_TAU_S` | Typical discharge current assumed until learned; time constant of the learned one. Defaults `1.4` / `3600`. |
+| `SAMPLE_S` / `PERSIST_S` | Service sampling interval and disk-write interval. Defaults `10` / `60`. |
+| `CUT_MARGIN_V` | How far above `CUTOFF_V` an unclean end still counts as a brownout at the cutoff. Default `0.15`. |
+| `CYCLE_MIN_DEPTH_PCT` / `USABLE_CYCLES` / `USABLE_OUTLIER_FRAC` | Usable-capacity learning: depth for a plug-in cycle, cycles averaged, outlier band. Defaults `50` / `10` / `0.2`. |
+| `SYS_FROM_RAILS` / `SYS_RATIO_MIN_SAMPLES` | Live charger estimate from the CM5 rails; samples before the learned ratio is used. Defaults `true` / `10`. |
 
 The `OCV_CURVE` table (per-cell open-circuit voltage → SoC) is only editable in
 the script.
@@ -459,7 +553,8 @@ you can sanity-check, and `--calibration` shows what has been learned.
 ## Requirements
 
 - **Hardware**: uConsole with the AXP223 PMIC (`/sys/class/power_supply/axp20x-battery`).
-- **Runtime**: `python3` (standard library only).
+- **Runtime**: `python3` (standard library only); systemd and udev for the
+  service.
 - **Optional**: uConsole-sleep ≥ 1.8 for the CPU governor line and profile
   menu; `notify-send` for their error notifications; `rofi` or `fuzzel` for
   `uconsole-battery-profile-menu`.
