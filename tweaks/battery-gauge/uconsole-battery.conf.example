@@ -101,6 +101,13 @@
 #R_LEARN_MAX_DT_S=90
 #R_LEARN_MIN_SAMPLES=10
 
+### Charger estimate. While charging, the system's draw is the CM5 / Pi 5 PMIC
+# rail power (vcgencmd pmic_read_adc) times a ratio learned on battery, used
+# once SYS_RATIO_MIN_SAMPLES runs on battery have been seen. false falls back
+# to the system draw last seen on battery.
+#SYS_FROM_RAILS=true
+#SYS_RATIO_MIN_SAMPLES=10
+
 ### TEXT_FORMAT --- Python str.format --- What the bar shows
 # Fields: {pct} {volt} {amps} {watts} {remaining} {status}. Examples:
 #   {pct}% {volt:.2f}V        -> "61% 3.68V"
