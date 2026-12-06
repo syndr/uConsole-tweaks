@@ -84,6 +84,7 @@ import glob
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -206,6 +207,15 @@ R_LEARN_MAX_DT_S = 90.0
 # Load steps needed before the learned R replaces R_INTERNAL_OHMS.
 R_LEARN_MIN_SAMPLES = 10
 
+# Charger estimate while charging: the AXP223 cannot measure its input, so the
+# system's share is taken live as the CM5 / Pi 5 PMIC rail power (vcgencmd
+# pmic_read_adc) times a ratio learned on battery (pack draw / rail power),
+# which covers the display, peripherals and conversion losses the rails miss.
+# Without vcgencmd the system draw last seen on battery is used instead.
+SYS_FROM_RAILS = True
+# Samples (one per discharging run) before the learned ratio is used.
+SYS_RATIO_MIN_SAMPLES = 10
+
 # Bar text. Python str.format fields: {pct} {volt} {amps} {watts} {remaining}
 # {status}. E.g. "{pct}% {volt:.2f}V" to show the voltage next to the percent.
 TEXT_FORMAT = "{pct}%"
@@ -247,6 +257,8 @@ CONFIG_TYPES = {
     "R_LEARN_MIN_DI": float,
     "R_LEARN_MAX_DT_S": float,
     "R_LEARN_MIN_SAMPLES": int,
+    "SYS_FROM_RAILS": bool,
+    "SYS_RATIO_MIN_SAMPLES": int,
     "TEXT_FORMAT": str,
     "FORCE_VOLTAGE": bool,
     "WAYBAR_SIGNAL": int,
@@ -261,6 +273,12 @@ R_EMA_N = 100
 # an edge offset is tapered to zero.
 CAL_BIN = 5
 CAL_TAPER_PCT = 10.0
+# System-draw ratio (pack draw / PMIC rail power): EMA memory (samples) and
+# plausibility bounds for one sample. Measured ~1.7-1.9 on a uConsole CM5.
+SYS_RATIO_EMA_N = 100
+SYS_RATIO_MIN, SYS_RATIO_MAX = 1.0, 4.0
+# Rail readings averaged per run, and the pause between them (s).
+RAIL_SAMPLES, RAIL_GAP_S = 5, 0.05
 
 # -----------------------------------------------------------------------------
 
@@ -481,6 +499,56 @@ def learned_r(cal):
     if LEARN_RESISTANCE and is_num(ohms) and is_num(n) and n >= R_LEARN_MIN_SAMPLES:
         return ohms, n
     return None, n if is_num(n) else 0
+
+
+def learned_sys_ratio(cal):
+    """(ratio, samples) of the learned system-draw ratio, or (None, n) if
+    there are not enough samples yet."""
+    s = cal.get("sys_ratio")
+    if not isinstance(s, dict):
+        return None, 0
+    n = s.get("n") if is_num(s.get("n")) else 0
+    ratio = s.get("ratio")
+    if is_num(ratio) and n >= SYS_RATIO_MIN_SAMPLES:
+        return ratio, n
+    return None, n
+
+
+_RAIL_RE = re.compile(r"^\s*(\S+)_([AV]) (?:current|volt)\(\d+\)=([0-9.eE+-]+)", re.M)
+
+
+def read_rails_once():
+    """One reading of total CM5 / Pi 5 PMIC rail power (W), or None."""
+    try:
+        out = subprocess.run(["vcgencmd", "pmic_read_adc"], capture_output=True,
+                             text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    amps, volts = {}, {}
+    for name, kind, value in _RAIL_RE.findall(out):
+        try:
+            (amps if kind == "A" else volts)[name] = float(value)
+        except ValueError:
+            continue
+    total = sum(a * volts[k] for k, a in amps.items() if k in volts)
+    return total if total > 0 else None
+
+
+def read_rails_w():
+    """Mean CM5 / Pi 5 PMIC rail power (W) over a few readings, or None where
+    vcgencmd or its pmic_read_adc command is unavailable. One reading swings
+    by +-0.7 W at idle; RAIL_SAMPLES of them, RAIL_GAP_S apart, by ~0.15 W."""
+    if not SYS_FROM_RAILS:
+        return None
+    vals = []
+    for i in range(RAIL_SAMPLES):
+        if i:
+            time.sleep(RAIL_GAP_S)
+        v = read_rails_once()
+        if v is None:
+            break  # no vcgencmd / no PMIC ADC: don't keep trying
+        vals.append(v)
+    return sum(vals) / len(vals) if vals else None
 
 
 def trusted_bins(cal):
@@ -738,14 +806,36 @@ def track_anchor(state, raw, stuck, status, est, i_signed, dt, gap_exceeded, pac
 
 
 def learn_calibration(cal, state, kind, raw, stuck, est_raw, voltage, current, dt,
-                      gap_exceeded, now):
-    """Feed one sample into the curve-offset and resistance learners.
-    Returns (changed, notes)."""
+                      gap_exceeded, now, rails_w=None):
+    """Feed one sample into the curve-offset, resistance and system-draw
+    learners. Returns (changed, notes)."""
     notes = []
     changed = False
     gauge_ok = raw is not None and not stuck
     if kind != "discharging":
         return changed, notes
+
+    # On battery the pack supplies everything, so pack draw / rail power is
+    # what to multiply the rails by to get the system's draw on the charger.
+    # Pack and rail power are averaged separately and divided, since the mean
+    # of per-sample ratios is biased high by the noise in the rail readings.
+    if rails_w and current < 0:
+        pack_w = abs(current) * voltage
+        ratio = pack_w / rails_w
+        if SYS_RATIO_MIN <= ratio <= SYS_RATIO_MAX:
+            s = cal.get("sys_ratio") if isinstance(cal.get("sys_ratio"), dict) else {}
+            if not (is_num(s.get("pack_w")) and is_num(s.get("rails_w"))):
+                s = {}
+            n = s.get("n") if is_num(s.get("n")) else 0
+            k = max(1.0 / (n + 1), 1.0 / SYS_RATIO_EMA_N)
+            pw = s.get("pack_w", pack_w)
+            rw = s.get("rails_w", rails_w)
+            pw, rw = pw + k * (pack_w - pw), rw + k * (rails_w - rw)
+            cal["sys_ratio"] = {"ratio": round(pw / rw, 4), "pack_w": round(pw, 4),
+                                "rails_w": round(rw, 4), "n": n + 1, "updated_ts": now}
+            changed = True
+        else:
+            notes.append(f"system ratio sample {ratio:.2f} rejected")
 
     if LEARN_CURVE and gauge_ok and 5 < raw < 100 and est_raw < 97:
         key = str(int(est_raw) // CAL_BIN * CAL_BIN)
@@ -913,9 +1003,11 @@ def estimate(force_voltage=False, debug=False):
         notes.append(capacity_status(learned))
     notes += track_anchor(state, raw_capacity, untrusted, status, est, i_signed, dt, gap_exceeded,
                           pack_mah)
+    # Rail power: learned against on battery, used on the charger.
+    rails_w = read_rails_w() if state.get("status_kind") in ("discharging", "charging") else None
     cal_changed, cal_notes = learn_calibration(cal, state, state.get("status_kind"), raw_capacity,
                                                untrusted, est_raw, voltage, current, dt,
-                                               gap_exceeded, now)
+                                               gap_exceeded, now, rails_w)
     notes += cal_notes
     if cal_changed:
         write_json(calibration_path(), cal)
@@ -970,6 +1062,9 @@ def estimate(force_voltage=False, debug=False):
             remaining_s = (100.0 - pct) * per_pt / 1000.0 / i_ema * 3600.0
             remaining_kind = "to_full"
 
+    sys_ratio, sys_ratio_n = learned_sys_ratio(cal)
+    sys_live_w = rails_w * sys_ratio if (rails_w and sys_ratio is not None) else None
+
     return {
         "status": status,
         "kind": kind,
@@ -1000,6 +1095,10 @@ def estimate(force_voltage=False, debug=False):
         "remaining_kind": remaining_kind,
         "remaining_basis": remaining_basis,
         "sys_w": state.get("sys_w") if is_num(state.get("sys_w")) else None,
+        "sys_live_w": sys_live_w,
+        "rails_w": rails_w,
+        "sys_ratio": sys_ratio,
+        "sys_ratio_n": sys_ratio_n,
         "mah_per_pt": mah_per_pt if is_num(mah_per_pt) else None,
         "rate_moves": state.get("rate_moves") if is_num(state.get("rate_moves")) else 0,
         "pack_mah": pack_mah,
@@ -1352,8 +1451,13 @@ def tooltip(st):
             lines.append("Remaining: estimating…")
     if st["kind"] == "charging":
         # No ACIN ADC on the AXP223: charger output = what goes into the pack
-        # (measured) + what the system takes (last seen on battery).
-        if st["sys_w"] is not None:
+        # (measured) + what the system takes: live from the PMIC rails when the
+        # ratio has been learned, else as last seen on battery.
+        if st["sys_live_w"] is not None:
+            lines.append(f"Charger: ~{st['power'] + st['sys_live_w']:.1f} W est. "
+                         f"({st['power']:.1f} W into pack + ~{st['sys_live_w']:.1f} W system: "
+                         f"CM5 rails {st['rails_w']:.1f} W × {st['sys_ratio']:.2f})")
+        elif st["sys_w"] is not None:
             lines.append(f"Charger: ~{st['power'] + st['sys_w']:.1f} W est. "
                          f"({st['power']:.1f} W into pack + ~{st['sys_w']:.1f} W system, from last discharge)")
         else:
@@ -1429,7 +1533,8 @@ def main():
             "curve": cal.get("curve"),
             "trusted_bins": trusted_bins(cal),
             "r": cal.get("r"),
-            "files": [learned_path(), calibration_path()],
+            "sys_ratio": cal.get("sys_ratio"),
+            "files":[learned_path(), calibration_path()],
         }, indent=2))
         return 0
     st = estimate(force_voltage=args.force_voltage, debug=args.debug)

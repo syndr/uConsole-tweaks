@@ -113,6 +113,14 @@ the files to start over.
   0.02–0.40 Ω are rejected; after `R_LEARN_MIN_SAMPLES` (10) steps the running
   mean replaces `R_INTERNAL_OHMS`. Useful when the pack has been changed and
   nobody re-ran the calibrate tool.
+- **System draw ratio** (`calibration.json`, `SYS_FROM_RAILS`) — on battery,
+  the pack's output divided by the CM5 / Pi 5 PMIC rail power
+  (`vcgencmd pmic_read_adc`, averaged over 5 readings per run). The rails cover
+  the compute module only, so the ratio accounts for the display, keyboard,
+  NVMe and the 5 V boost converter's losses; ~1.7–1.9 on a uConsole CM5,
+  roughly constant from idle to all cores busy. Pack and rail power are
+  averaged separately and divided. Used for the charger estimate after
+  `SYS_RATIO_MIN_SAMPLES` (10) runs on battery.
 
 Tooltip text is escaped for Pango markup; a literal `<` or `&` in it (for
 instance from `TEXT_FORMAT`) would otherwise blank the whole tooltip.
@@ -156,13 +164,17 @@ The tooltip also carries:
   has no ACIN voltage/current ADC (its IIO channels are the thermistor pin,
   battery voltage, charge/discharge current and die temperature), so the
   charger can't be measured. What can be: the power going into the pack
-  (`voltage_now × current_now`), plus the system's own draw, which is what the
-  pack was supplying during the last discharge (the 5-minute average, kept
-  across the plug-in). The line says `Charger: ~8.3 W est. (2.8 W into pack +
-  ~5.5 W system, from last discharge)`, or notes that the system draw hasn't
-  been measured yet if the device booted on the charger. The system draw is
-  as of the last discharge, so screen-off charging reads high and heavy use
-  reads low.
+  (`voltage_now × current_now`), plus the system's own draw, taken live as the
+  CM5's PMIC rail power times the learned system draw ratio (below):
+  `Charger: ~8.4 W est. (3.2 W into pack + ~5.2 W system: CM5 rails 2.9 W ×
+  1.80)`. The system takes what it needs first and the pack gets the rest, so
+  under heavy load the pack share shrinks (to ~0.4 W with all four cores busy
+  on the author's charger) while the total rises. Until the ratio has
+  been learned, or without `vcgencmd`, the system draw is what the pack was
+  supplying during the last discharge (the 5-minute average, kept across the
+  plug-in): `… ~5.5 W system, from last discharge)`, which reads high when
+  charging idle and low under heavy use. If neither is known yet the line says
+  so.
 - **Pack** — the capacity in use and where it came from: `configured`
   (`PACK_CAPACITY_MAH`), `device tree` (`charge_full_design`, 6700 mAh on the
   stock pack) or `learned`.
@@ -235,7 +247,7 @@ Output modes:
 | `uconsole-battery --percent` | just the integer, e.g. `27` |
 | `uconsole-battery --text` | `27% (discharging, ~1h 05m left)` |
 | `uconsole-battery --force-voltage` | always display the voltage estimate (the original behaviour) |
-| `uconsole-battery --calibration` | learned capacity, curve offsets and resistance as JSON |
+| `uconsole-battery --calibration` | learned capacity, curve offsets, resistance and system draw ratio as JSON |
 | `uconsole-battery --debug` | additionally log config overrides, state and the stuck decision to stderr |
 
 The tooltip always shows the raw voltage/current, which source is in use, and
