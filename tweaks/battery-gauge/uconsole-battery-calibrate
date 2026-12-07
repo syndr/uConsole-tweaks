@@ -22,7 +22,7 @@ Requirements (checked before measuring):
   * The induced current step must be large enough to measure cleanly.
 
 Output is the suggested R_INTERNAL_OHMS value for uconsole-battery's config
-file (~/.config/uconsole-battery.conf).
+file (/etc/uconsole-battery.conf).
 """
 
 import argparse
@@ -208,7 +208,7 @@ def main():
         print(f"  ! measured R={r:.3f} ohm is outside the plausible range "
               f"[{R_MIN}, {R_MAX}] — likely a bad run")
     print(f"\nSuggested R_INTERNAL_OHMS = {clamped:.3f}")
-    print("Put it in ~/.config/uconsole-battery.conf (or /etc/uconsole-battery.conf):")
+    print("Put it in /etc/uconsole-battery.conf (the battery service reads only that file):")
     print(f"    R_INTERNAL_OHMS={clamped:.3f}")
     print("Note: uconsole-battery also learns the resistance passively from normal use,")
     print("and that learned value takes precedence once it has enough load steps.")

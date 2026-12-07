@@ -1,0 +1,4 @@
+# Wake uconsole-battery.service on any power-supply change (plug, unplug,
+# charge complete) so it samples and writes its state at once instead of at
+# its next interval. Harmless if the service isn't running.
+SUBSYSTEM=="power_supply", ACTION=="change", RUN+="/usr/bin/systemctl --no-block kill --signal=SIGUSR1 uconsole-battery.service"

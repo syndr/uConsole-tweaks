@@ -1,4 +1,4 @@
-VERSION ?= 0.6.1
+VERSION ?= 0.7.0
 DEB := uconsole-tweaks.deb
 
 SOURCES := $(wildcard tweaks/*/*) make_uconsole-tweaks_package.sh
@@ -15,7 +15,7 @@ $(DEB): $(SOURCES)
 	ENV_VERSION=$(VERSION) bash ./make_uconsole-tweaks_package.sh
 
 install: $(DEB)
-	sudo apt install -y ./$(DEB)
+	sudo apt install --reinstall -y ./$(DEB)
 
 reinstall: clean install
 

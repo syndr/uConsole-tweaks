@@ -2,12 +2,16 @@
 #                  uconsole-battery configuration file                    #
 ###########################################################################
 #
-# Device-specific overrides for /usr/local/bin/uconsole-battery. The script
-# reads, in order, /etc/uconsole-battery.conf and then
-# ~/.config/uconsole-battery.conf ($XDG_CONFIG_HOME/uconsole-battery.conf);
-# a key set in a later file wins. KEY=VALUE, one per line, '#' comments.
-# Every key is optional; the values shown are the package defaults.
-# `uconsole-battery --debug` prints which overrides were applied.
+# Device-specific overrides for /usr/local/bin/uconsole-battery. Put them in
+# /etc/uconsole-battery.conf: the battery service (uconsole-battery.service)
+# reads only that file, and restarting it applies changes:
+#   sudo systemctl restart uconsole-battery
+# ~/.config/uconsole-battery.conf may set only the display keys TEXT_FORMAT,
+# WARNING_PCT, CRITICAL_PCT and WAYBAR_SIGNAL (they win over /etc); other keys
+# there are ignored, and the tooltip says so.
+# KEY=VALUE, one per line, '#' comments. Every key is optional; the values
+# shown are the package defaults. `uconsole-battery --debug` prints which
+# overrides were applied.
 
 ### PACK_CAPACITY_MAH --- [mAh] --- Total pack capacity
 # Scales the charge count, the runtime estimate and STUCK_NO_MOVE_PCT (how much
@@ -100,6 +104,44 @@
 #R_LEARN_MIN_DI=0.3
 #R_LEARN_MAX_DT_S=90
 #R_LEARN_MIN_SAMPLES=10
+
+### CUTOFF_V --- [V] --- Where the board browns out
+# Terminal voltage at which the uConsole shuts off (not the AXP223's own
+# 2.9 V power-off: something downstream gives up first). 0% on the displayed
+# scale is where the terminal would reach this at the typical load.
+#CUTOFF_V=3.2
+
+### Full at the end of the charger's constant-voltage taper, even while it
+# still reports Charging: terminal >= voltage_max - FULL_CV_MARGIN_V and
+# charge current <= FULL_TAPER_FRAC x constant_charge_current, for
+# FULL_HOLD_S seconds. Released when the terminal falls FULL_RELEASE_V below
+# voltage_max, or the charger stops charging.
+#FULL_CV_MARGIN_V=0.03
+#FULL_TAPER_FRAC=0.10
+#FULL_HOLD_S=120
+#FULL_RELEASE_V=0.10
+
+### Typical load. A 1-hour average of the discharge current (LONG_TAU_S),
+# kept across charges and reboots, sets the cutoff point and half of the
+# remaining-time blend. I_TYP_DEFAULT_A is assumed until it exists.
+#I_TYP_DEFAULT_A=1.4
+#LONG_TAU_S=3600
+
+### Service timing. Sample every SAMPLE_S seconds; write the state to
+# /var/lib/uconsole-battery every PERSIST_S seconds, and at once on a charge
+# status change, a power-supply uevent or shutdown.
+#SAMPLE_S=10
+#PERSIST_S=60
+
+### Usable-capacity learning (mAh from full to the cutoff), from discharge
+# cycles: a brownout within CUT_MARGIN_V of CUTOFF_V (weight 1), a clean
+# low-battery shutdown (0.5), a plug-in after CYCLE_MIN_DEPTH_PCT drawn
+# (depth x 0.5). The last USABLE_CYCLES are averaged; cycles further than
+# USABLE_OUTLIER_FRAC from their median are ignored.
+#CUT_MARGIN_V=0.15
+#CYCLE_MIN_DEPTH_PCT=50
+#USABLE_CYCLES=10
+#USABLE_OUTLIER_FRAC=0.2
 
 ### Charger estimate. While charging, the system's draw is the CM5 / Pi 5 PMIC
 # rail power (vcgencmd pmic_read_adc) times a ratio learned on battery, used

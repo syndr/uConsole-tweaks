@@ -7,12 +7,13 @@
 //    .critical,.full} — the same class names the built-in battery module uses.
 // 4. Optional: the CPU profile menu at the end of the block (see the README).
 //
-// The script emits JSON, so `return-type` MUST be "json". It is stateless and
-// cheap; waybar re-runs it every `interval` seconds.
+// The script emits JSON, so `return-type` MUST be "json". It reads what
+// uconsole-battery.service publishes, so it is cheap; waybar re-runs it every
+// `interval` seconds (10 matches the service's sampling).
 "custom/uconsole-battery": {
 	"exec": "/usr/local/bin/uconsole-battery",
 	"return-type": "json",
-	"interval": 30,
+	"interval": 10,
 	"tooltip": true,
 	"format": "{icon} {}",
 	"format-icons": {
