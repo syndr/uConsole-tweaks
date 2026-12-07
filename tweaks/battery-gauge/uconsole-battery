@@ -1185,6 +1185,21 @@ def track_full(state, status, flow_signed_mah, gap_exceeded, now):
     state["fsf_mah"] = max(0.0, fsf - flow_signed_mah)
 
 
+def check_unseen_change(state, est_now, status, gap_exceeded):
+    """Across a sample gap (powered off, suspended, service stopped) charge can
+    go in or out unseen, e.g. charging while off. If the voltage estimate moved
+    more than CC_REANCHOR_PCT over the gap, the count since full no longer
+    holds: drop it until the next full. Returns a note or None."""
+    prev = state.get("last_est")
+    state["last_est"] = round(est_now, 2)
+    if (not gap_exceeded or status == "Full" or not state.get("fsf_valid")
+            or not is_num(prev) or abs(est_now - prev) <= CC_REANCHOR_PCT):
+        return None
+    state["fsf_valid"] = False
+    return (f"charge changed {prev:.0f}% -> {est_now:.0f}% while not sampled; "
+            f"count since full dropped until the next full")
+
+
 def taper_limits(path):
     """(charge voltage V, termination current A) for the taper-full test."""
     v_max = read_int(path, "voltage_max")
@@ -1325,6 +1340,11 @@ def estimate(state, cal, now=None, force_voltage=False, debug=False):
     notes = track_session(state, status, raw_capacity, stuck, dt, gap_exceeded, i_avg, flow_inc, now,
                           voltage)
     track_full(state, status, i_signed * dt / 3600.0 * 1000.0, gap_exceeded, now)
+    # Unsmoothed: the EMA would carry half of the pre-gap value.
+    unseen = check_unseen_change(state, max(0.0, min(100.0, est_raw + offset)), status,
+                                 gap_exceeded)
+    if unseen:
+        notes.append(unseen)
     # The session tracker and capacity learner keep the plain stuck flag: they
     # go on measuring the BMC's scale even when that scale is not used.
     learned = update_learned(state, raw_capacity, learned, pack_ref, design_mah, now)
@@ -2062,7 +2082,7 @@ def run_daemon(debug=False):
             cal_dirty = cal_dirty or st["cal_changed"]
             write_json(status_path(), {"st": st})
             for n in st["notes"]:
-                if "logged" in n:
+                if "logged" in n or "while not sampled" in n:
                     log(n)
         if flags["stop"]:
             line = record_low_shutdown(state, now)

@@ -288,7 +288,10 @@ full until the charger stops charging or the terminal falls
 
 **Usable capacity, learned across cycles.** The service counts the charge
 drawn since the last full charge (partial recharges count back
-down, and time powered off adds nothing). A discharge cycle is logged to
+down, and time powered off adds nothing). If the voltage estimate moved more
+than `CC_REANCHOR_PCT` (15 points) while nothing was sampling, e.g. the pack
+was charged while the device was off, the count is dropped until the next
+full charge rather than logging a cycle from a wrong starting point. A discharge cycle is logged to
 `cycles.jsonl` when it ends:
 
 | End | How it's detected | Usable capacity logged | Weight |
