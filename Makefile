@@ -15,7 +15,7 @@ $(DEB): $(SOURCES)
 	ENV_VERSION=$(VERSION) bash ./make_uconsole-tweaks_package.sh
 
 install: $(DEB)
-	sudo apt install -y ./$(DEB)
+	sudo apt install --reinstall -y ./$(DEB)
 
 reinstall: clean install
 
