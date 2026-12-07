@@ -42,6 +42,12 @@ it then contradicts the configured one by more than CAPACITY_MISMATCH_PCT. In
 that case the BMC percentage is neither displayed nor learned from; the
 coulomb count over the configured capacity is displayed instead.
 
+"Full" is the charger reporting Full, or the end of its constant-voltage
+taper: the terminal at the charge voltage with the charge current under the
+AXP's 10% termination point for FULL_HOLD_S. On a large pack the AXP's
+charging bit can stay set for hours through that tail, so without this the
+count would never snap to 100 and "drawn since full" would never start.
+
 The displayed percentage is on a usable scale: 0% is where the terminal
 voltage would reach CUTOFF_V (3.2 V, where the board browns out) at the
 typical load, not where the cells are empty.
@@ -228,6 +234,18 @@ I_TYP_DEFAULT_A = 1.4
 # across charges). Sets the cutoff point and half of the remaining-time blend.
 LONG_TAU_S = 3600.0
 
+# Full at the end of the constant-voltage taper, while the charger still says
+# Charging: terminal >= voltage_max (sysfs) - FULL_CV_MARGIN_V and charge
+# current <= FULL_TAPER_FRAC * constant_charge_current (the AXP's own 10%
+# termination point), held for FULL_HOLD_S. Released when the charger stops
+# charging or the terminal falls FULL_RELEASE_V below the charge voltage.
+FULL_CV_MARGIN_V = 0.03
+FULL_TAPER_FRAC = 0.10
+FULL_HOLD_S = 120.0
+FULL_RELEASE_V = 0.10
+FULL_CV_FALLBACK_V = 4.20
+FULL_CHARGE_FALLBACK_A = 2.0
+
 # Service: sample every SAMPLE_S; write state to disk every PERSIST_S, and at
 # once on any charge-status change, power_supply uevent (SIGUSR1) or SIGTERM.
 SAMPLE_S = 10.0
@@ -305,6 +323,10 @@ CONFIG_TYPES = {
     "CYCLE_MIN_DEPTH_PCT": float,
     "USABLE_CYCLES": int,
     "USABLE_OUTLIER_FRAC": float,
+    "FULL_CV_MARGIN_V": float,
+    "FULL_TAPER_FRAC": float,
+    "FULL_HOLD_S": float,
+    "FULL_RELEASE_V": float,
     "TEXT_FORMAT": str,
     "FORCE_VOLTAGE": bool,
     "WAYBAR_SIGNAL": int,
@@ -1151,8 +1173,8 @@ def record_cycle(state, end_kind, usable_mah, weight, now, **extra):
 
 
 def track_full(state, status, flow_signed_mah, gap_exceeded, now):
-    """Charge drawn since the last full charge (fsf_mah). Starts at a charger
-    'Full'; a sample gap adds nothing (the device was off, or nothing was
+    """Charge drawn since the last full charge (fsf_mah). Starts at 'Full'
+    (the charger's, or the end of its CV taper); a sample gap adds nothing (the device was off, or nothing was
     sampling). Partial recharges count back down."""
     if status == "Full":
         state.update({"fsf_mah": 0.0, "fsf_valid": True, "full_ts": now, "cycle_end": None})
@@ -1161,6 +1183,39 @@ def track_full(state, status, flow_signed_mah, gap_exceeded, now):
         return
     fsf = state.get("fsf_mah") if is_num(state.get("fsf_mah")) else 0.0
     state["fsf_mah"] = max(0.0, fsf - flow_signed_mah)
+
+
+def taper_limits(path):
+    """(charge voltage V, termination current A) for the taper-full test."""
+    v_max = read_int(path, "voltage_max")
+    i_cc = read_int(path, "constant_charge_current")
+    cv = v_max / 1e6 if v_max else FULL_CV_FALLBACK_V
+    i_chg = i_cc / 1e6 if i_cc else FULL_CHARGE_FALLBACK_A
+    return cv, FULL_TAPER_FRAC * i_chg
+
+
+def track_taper_full(state, status, voltage, current, now, gap_exceeded, limits):
+    """Count the end of the constant-voltage taper as full while the charger
+    still reports Charging. Returns the effective status ("Full" while
+    latched, else `status`)."""
+    cv, i_term = limits
+    if status != "Charging":
+        state.update({"taper_full": False, "taper_since_ts": None})
+        return status
+    if state.get("taper_full"):
+        if voltage < cv - FULL_RELEASE_V:
+            state.update({"taper_full": False, "taper_since_ts": None})
+            return status
+        return "Full"
+    in_taper = voltage >= cv - FULL_CV_MARGIN_V and 0.0 <= current <= i_term
+    since = state.get("taper_since_ts")
+    if not in_taper or gap_exceeded or not is_num(since):
+        state["taper_since_ts"] = now if (in_taper and not gap_exceeded) else None
+        return status
+    if now - since >= FULL_HOLD_S:
+        state.update({"taper_full": True, "taper_full_ts": now})
+        return "Full"
+    return status
 
 
 def check_previous_end(state, now, boot_ts=None):
@@ -1219,6 +1274,16 @@ def estimate(state, cal, now=None, force_voltage=False, debug=False):
 
     voltage = v_uv / 1e6
     current = (i_ua or 0) / 1e6  # amps; negative = discharging
+    if now is None:
+        now = time.time()
+
+    # The charger's own status, then the effective one: the end of its CV
+    # taper counts as Full (see track_taper_full).
+    charger_status = status
+    limits = taper_limits(path)
+    prev_ts = state.get("ts")
+    taper_gap = not is_num(prev_ts) or now - prev_ts > MAX_SAMPLE_GAP_S
+    status = track_taper_full(state, status, voltage, current, now, taper_gap, limits)
 
     # Reference capacity: config, else device tree, else fallback.
     pack_ref = PACK_CAPACITY_MAH
@@ -1247,8 +1312,6 @@ def estimate(state, cal, now=None, force_voltage=False, debug=False):
     ocv = voltage - ir
 
     debug_log(debug, f"state in:  {state}")
-    if now is None:
-        now = time.time()
     est_raw = interpolate_soc(ocv)
     offset = curve_offset(cal, est_raw, mis_scaled)
     est = smooth(state, max(0.0, min(100.0, est_raw + offset)))
@@ -1375,6 +1438,10 @@ def estimate(state, cal, now=None, force_voltage=False, debug=False):
 
     return {
         "status": status,
+        "charger_status": charger_status,
+        "taper_full": bool(state.get("taper_full")),
+        "taper_full_ts": state.get("taper_full_ts") if state.get("taper_full") else None,
+        "term_a": limits[1],
         "kind": kind,
         "voltage": voltage,
         "current": current,
@@ -1756,6 +1823,12 @@ def details_lines(st):
         lines.append(f"Source: charge count from voltage est {st['anchor_pct']}% "
                      f"(now {st['estimate']}%) — BMC stuck at {raw_txt}")
 
+    if st.get("taper_full"):
+        since = st.get("taper_full_ts")
+        when = f" since {time.strftime('%H:%M', time.localtime(since))}" if is_num(since) else ""
+        lines.append(f"Charger: reports {st['charger_status']}, {st['current'] * 1000:.0f} mA at "
+                     f"{st['voltage']:.3f} V — counted as full (taper below "
+                     f"{st['term_a'] * 1000:.0f} mA{when})")
     if st["status_for_s"] is not None:
         label = {"discharging": "On battery", "charging": "Charging for"}.get(st["kind"], "On charger")
         boot = " (since boot)" if st["status_since_boot"] else ""
@@ -1891,6 +1964,8 @@ def tooltip(st):
         else:
             lines.append(f"{G_PLUG}  {st['power']:.1f} W to pack")
     else:
+        if st.get("taper_full"):
+            lines.append(f"{G_PLUG}  charger topping off  {st['current'] * 1000:.0f} mA")
         lines.append(f"{G_POWER}  {st['voltage']:.2f} V  {st['current']:+.2f} A")
 
     if st.get("cpu"):

@@ -216,7 +216,7 @@ evidence that the BMC is mis-scaled for this pack, and:
 
 - uses the configured capacity, and only reports the learned one;
 - stops displaying the BMC percentage, and shows the charge count over the
-  configured capacity instead (100 when the charger reports `Full`, re-anchored
+  configured capacity instead (100 at full — see below — re-anchored
   on the voltage estimate if the two drift more than `CC_REANCHOR_PCT` apart);
 - stops learning curve offsets from the BMC and stops applying the ones already
   stored, since they were learned against the wrong scale;
@@ -274,8 +274,20 @@ shown   = (native - cut) / (100 - cut)  (native: BMC %, charge count or estimate
 kept across charges and reboots, so the 0% point doesn't jump with every load
 spike. Until it exists `I_TYP_DEFAULT_A` (1.4 A) is assumed.
 
+**When is it full?** When the charger reports `Full`, or at the end of its
+constant-voltage taper: terminal within `FULL_CV_MARGIN_V` (30 mV) of
+`voltage_max`, charge current at or under `FULL_TAPER_FRAC` (10%) of
+`constant_charge_current` (the AXP's own termination point, ~195 mA at the
+1.95 A default), held for `FULL_HOLD_S` (2 min). On a large pack the AXP223
+can keep its charging bit set for hours through that tail at a few tens of mA,
+so waiting for its `Full` would leave the count short of 100 and never start
+the count since full below. The tooltip then says `full` with a "charger
+topping off" line; `--details` shows what the charger itself reports. It stays
+full until the charger stops charging or the terminal falls
+`FULL_RELEASE_V` (100 mV) below the charge voltage.
+
 **Usable capacity, learned across cycles.** The service counts the charge
-drawn since the charger last reported `Full` (partial recharges count back
+drawn since the last full charge (partial recharges count back
 down, and time powered off adds nothing). A discharge cycle is logged to
 `cycles.jsonl` when it ends:
 
@@ -509,6 +521,7 @@ overrides were applied.
 | `BATTERY_NAME` | Preferred power-supply name. Default `axp20x-battery`; falls back to the first `Battery`-type supply. |
 | `WARNING_PCT` / `CRITICAL_PCT` | waybar state thresholds. Defaults `30` / `15`. |
 | `CUTOFF_V` | Terminal voltage where the board browns out; 0% of the displayed scale. Default `3.2`. |
+| `FULL_CV_MARGIN_V` / `FULL_TAPER_FRAC` / `FULL_HOLD_S` / `FULL_RELEASE_V` | Full at the end of the CV taper: margin below `voltage_max` (V), termination current as a fraction of `constant_charge_current`, hold time (s), release drop (V). Defaults `0.03` / `0.10` / `120` / `0.10`. |
 | `I_TYP_DEFAULT_A` / `LONG_TAU_S` | Typical discharge current assumed until learned; time constant of the learned one. Defaults `1.4` / `3600`. |
 | `SAMPLE_S` / `PERSIST_S` | Service sampling interval and disk-write interval. Defaults `10` / `60`. |
 | `CUT_MARGIN_V` | How far above `CUTOFF_V` an unclean end still counts as a brownout at the cutoff. Default `0.15`. |

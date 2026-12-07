@@ -111,6 +111,16 @@
 # scale is where the terminal would reach this at the typical load.
 #CUTOFF_V=3.2
 
+### Full at the end of the charger's constant-voltage taper, even while it
+# still reports Charging: terminal >= voltage_max - FULL_CV_MARGIN_V and
+# charge current <= FULL_TAPER_FRAC x constant_charge_current, for
+# FULL_HOLD_S seconds. Released when the terminal falls FULL_RELEASE_V below
+# voltage_max, or the charger stops charging.
+#FULL_CV_MARGIN_V=0.03
+#FULL_TAPER_FRAC=0.10
+#FULL_HOLD_S=120
+#FULL_RELEASE_V=0.10
+
 ### Typical load. A 1-hour average of the discharge current (LONG_TAU_S),
 # kept across charges and reboots, sets the cutoff point and half of the
 # remaining-time blend. I_TYP_DEFAULT_A is assumed until it exists.
