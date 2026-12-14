@@ -234,6 +234,32 @@ I_TYP_DEFAULT_A = 1.4
 # across charges). Sets the cutoff point and half of the remaining-time blend.
 LONG_TAU_S = 3600.0
 
+# Low-battery shutdown by the service (off by default: turn upower's
+# CriticalPowerAction off when enabling it). The device powers off when the
+# OCV has been at or below
+#   OCV_sd = CUTOFF_V + I_peak * R + SHUTDOWN_MARGIN_V
+# for SHUTDOWN_HOLD_S, i.e. where a load of I_peak would pull the terminal
+# down to the brownout point. I_peak is SHUTDOWN_PEAK_A if set, else the
+# highest 30 s average current seen below SHUTDOWN_LOW_PCT over the last
+# discharges (meant to be with the CPU governor in its low-battery mode),
+# else SHUTDOWN_PEAK_FALLBACK_A. With it enabled, 0% on the display is OCV_sd.
+# The shutdown is scheduled SHUTDOWN_GRACE_MIN minutes ahead (`shutdown -c`
+# aborts it) and cancelled if charging starts. A terminal at or below
+# CUTOFF_V + EMERGENCY_MARGIN_V on two consecutive samples powers off at once.
+SHUTDOWN_ENABLE = False
+SHUTDOWN_PEAK_A = None
+SHUTDOWN_PEAK_FALLBACK_A = 2.0
+SHUTDOWN_LOW_PCT = 15.0
+SHUTDOWN_MARGIN_V = 0.03
+SHUTDOWN_HOLD_S = 30.0
+SHUTDOWN_GRACE_MIN = 1
+EMERGENCY_MARGIN_V = 0.05
+# Peak learning: 30 s current average, minimum time below SHUTDOWN_LOW_PCT for
+# a discharge's peak to count, and how many discharges' peaks are kept.
+PEAK_TAU_S = 30.0
+PEAK_MIN_LOW_S = 120.0
+PEAK_KEEP = 5
+
 # Full at the end of the constant-voltage taper, while the charger still says
 # Charging: terminal >= voltage_max (sysfs) - FULL_CV_MARGIN_V and charge
 # current <= FULL_TAPER_FRAC * constant_charge_current (the AXP's own 10%
@@ -323,6 +349,14 @@ CONFIG_TYPES = {
     "CYCLE_MIN_DEPTH_PCT": float,
     "USABLE_CYCLES": int,
     "USABLE_OUTLIER_FRAC": float,
+    "SHUTDOWN_ENABLE": bool,
+    "SHUTDOWN_PEAK_A": float,
+    "SHUTDOWN_PEAK_FALLBACK_A": float,
+    "SHUTDOWN_LOW_PCT": float,
+    "SHUTDOWN_MARGIN_V": float,
+    "SHUTDOWN_HOLD_S": float,
+    "SHUTDOWN_GRACE_MIN": int,
+    "EMERGENCY_MARGIN_V": float,
     "FULL_CV_MARGIN_V": float,
     "FULL_TAPER_FRAC": float,
     "FULL_HOLD_S": float,
@@ -1078,10 +1112,10 @@ def update_learned(state, raw, learned, pack_ref, design_mah, now):
 # capacity they measured (mAh from full to the cutoff) is counted against
 # directly.
 
-def cutoff_point(cal, r_used, i_typ, mis_scaled):
-    """(ocv_cut, soc_cut): the OCV at which the terminal reaches CUTOFF_V while
-    i_typ flows, and its native state of charge."""
-    ocv_cut = CUTOFF_V + max(0.0, min(MAX_IR_CORRECTION_V, i_typ * r_used))
+def cutoff_point(cal, r_used, i_load, mis_scaled, margin=0.0):
+    """(ocv_cut, soc_cut): the OCV at which the terminal reaches CUTOFF_V +
+    margin while i_load flows, and its native state of charge."""
+    ocv_cut = CUTOFF_V + margin + max(0.0, min(MAX_IR_CORRECTION_V, i_load * r_used))
     raw = interpolate_soc(ocv_cut)
     return ocv_cut, max(0.0, min(99.0, raw + curve_offset(cal, raw, mis_scaled)))
 
@@ -1114,8 +1148,8 @@ def usable_capacity(cycles):
     """Learned usable capacity from the cycle log: (mAh or None, cycles used,
     total weight). One entry per discharge (start_ts), its highest-weight end;
     the last USABLE_CYCLES of those; outliers beyond USABLE_OUTLIER_FRAC of
-    the median dropped; weighted mean. Trusted once a brownout cycle (weight 1)
-    or a total weight of 1.5 is in."""
+    the median dropped; weighted mean. Trusted once a weight-1 cycle (brownout,
+    or the service's own shutdown) or a total weight of 1.5 is in."""
     best = {}
     for c in cycles:
         key = c.get("start_ts")
@@ -1270,6 +1304,107 @@ def record_low_shutdown(state, now):
                         end_v=state.get("last_voltage"), i_typ=state.get("i_long"))
 
 
+def shutdown_peak(cal):
+    """(I_peak amps, source) the shutdown point protects against."""
+    if is_num(SHUTDOWN_PEAK_A) and SHUTDOWN_PEAK_A > 0:
+        return float(SHUTDOWN_PEAK_A), "configured"
+    peaks = [p for p in (cal.get("peak_low") or {}).get("peaks", []) if is_num(p) and p > 0]
+    if peaks:
+        return max(peaks), "learned"
+    return SHUTDOWN_PEAK_FALLBACK_A, "default"
+
+
+def track_peak(state, kind, pct_usable, i_avg, dt, gap_exceeded):
+    """30 s average discharge current; its maximum below SHUTDOWN_LOW_PCT in
+    this discharge, and how long it has been that low."""
+    if kind != "discharging" or gap_exceeded or dt <= 0:
+        state["i30"] = None
+        return
+    k = 1.0 - math.exp(-dt / max(PEAK_TAU_S, 1.0))
+    i30 = state.get("i30")
+    i30 = i_avg if not is_num(i30) else i30 + k * (i_avg - i30)
+    state["i30"] = i30
+    if pct_usable <= SHUTDOWN_LOW_PCT:
+        low_s = state.get("peak_low_s") if is_num(state.get("peak_low_s")) else 0.0
+        state["peak_low_s"] = low_s + dt
+        pk = state.get("peak_cur")
+        state["peak_cur"] = i30 if not is_num(pk) else max(pk, i30)
+
+
+def close_peak(state, cal, now):
+    """At the end of a discharge: keep its low-battery peak if it was low long
+    enough. Returns True if the calibration changed."""
+    pk, low_s = state.get("peak_cur"), state.get("peak_low_s")
+    state.update({"peak_cur": None, "peak_low_s": 0.0, "i30": None})
+    if not is_num(pk) or not is_num(low_s) or low_s < PEAK_MIN_LOW_S:
+        return False
+    entry = cal.get("peak_low") if isinstance(cal.get("peak_low"), dict) else {}
+    peaks = [p for p in entry.get("peaks", []) if is_num(p)][-(PEAK_KEEP - 1):] + [round(pk, 3)]
+    cal["peak_low"] = {"peaks": peaks, "updated_ts": now}
+    return True
+
+
+def check_shutdown(state, kind, ocv, voltage, now, ocv_sd):
+    """Low-battery shutdown decision: None, "schedule", "now" or "cancel"."""
+    if kind != "discharging":
+        state.update({"sd_low_since": None, "sd_emerg_n": 0})
+        return "cancel" if state.get("shutdown_at") else None
+    if state.get("shutdown_now"):
+        return None
+    if voltage <= CUTOFF_V + EMERGENCY_MARGIN_V:
+        state["sd_emerg_n"] = (state.get("sd_emerg_n") or 0) + 1
+        if state["sd_emerg_n"] >= 2:
+            return "now"
+    else:
+        state["sd_emerg_n"] = 0
+    if state.get("shutdown_at"):
+        return None
+    if ocv > ocv_sd:
+        state["sd_low_since"] = None
+        return None
+    since = state.get("sd_low_since")
+    if not is_num(since):
+        state["sd_low_since"] = now
+        return None
+    return "schedule" if now - since >= SHUTDOWN_HOLD_S else None
+
+
+def run_cmd(argv):
+    """Run a system command from the service; returns an error string or None."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return repr(e)
+    return None if r.returncode == 0 else (r.stderr.strip() or f"exit {r.returncode}")
+
+
+def act_on_shutdown(state, cal, action, st, now):
+    """Carry out a check_shutdown decision (service only). Returns notes."""
+    notes = []
+    if action == "cancel":
+        err = run_cmd(["shutdown", "-c"])
+        state["shutdown_at"] = None
+        notes.append("charging: low-battery shutdown cancelled" + (f" ({err})" if err else ""))
+    elif action == "schedule":
+        i_peak = st.get("i_peak")
+        if state.get("fsf_valid") and not state.get("cycle_end"):
+            line = record_cycle(state, "gauge-shutdown", state.get("fsf_mah") or 0.0, 1.0, now,
+                                end_v=round(st["voltage"], 3), ocv_sd=round(st["ocv_cut"], 3),
+                                i_peak=i_peak, i_typ=state.get("i_long"))
+            if line:
+                notes.append(f"battery empty: usable {line['usable_mah']:.0f} mAh logged (weight 1)")
+        grace = max(0, int(SHUTDOWN_GRACE_MIN))
+        err = run_cmd(["shutdown", "-P", f"+{grace}",
+                       "uconsole-battery: battery empty, powering off"])
+        state["shutdown_at"] = now + grace * 60
+        notes.append(f"battery empty at OCV {st['ocv']:.3f} V (shutdown point {st['ocv_cut']:.3f} V): "
+                     f"powering off in {grace} min" + (f"; shutdown failed: {err}" if err else ""))
+    elif action == "now":
+        state["shutdown_now"] = True
+        notes.append(f"terminal {st['voltage']:.3f} V at the brownout margin: powering off now")
+    return notes
+
+
 # --- main estimate -----------------------------------------------------------
 
 def estimate(state, cal, now=None, force_voltage=False, debug=False):
@@ -1391,7 +1526,12 @@ def estimate(state, cal, now=None, force_voltage=False, debug=False):
     i_long = state.get("i_long")
     i_typ_known = is_num(i_long) and i_long > 0.05
     i_typ = i_long if i_typ_known else I_TYP_DEFAULT_A
-    ocv_cut, soc_cut = cutoff_point(cal, r_used, i_typ, mis_scaled)
+    # With the service's low-battery shutdown on, 0% is the shutdown point.
+    i_peak, i_peak_src = shutdown_peak(cal)
+    if SHUTDOWN_ENABLE:
+        ocv_cut, soc_cut = cutoff_point(cal, r_used, i_peak, mis_scaled, SHUTDOWN_MARGIN_V)
+    else:
+        ocv_cut, soc_cut = cutoff_point(cal, r_used, i_typ, mis_scaled)
     u_est = (100.0 - soc_cut) * per_pt
     u_learned, u_cycles, u_weight = usable_cached()
     usable_mah = u_learned if u_learned else u_est
@@ -1425,6 +1565,9 @@ def estimate(state, cal, now=None, force_voltage=False, debug=False):
                 notes.append(f"plug-in after {depth:.0f}% drawn: usable {line['usable_mah']:.0f} mAh logged")
 
     pct_int = int(round(pct_usable))
+    track_peak(state, kind, pct_usable, i_avg, dt, gap_exceeded)
+    if prev_kind == "discharging" and kind != "discharging" and ROLE == "daemon":
+        cal_changed = close_peak(state, cal, now) or cal_changed
     est_int = int(round(to_usable(est, soc_cut)))
     power = abs(voltage * current)
 
@@ -1493,6 +1636,10 @@ def estimate(state, cal, now=None, force_voltage=False, debug=False):
         "remaining_kind": remaining_kind,
         "remaining_basis": remaining_basis,
         "cutoff_v": CUTOFF_V,
+        "shutdown_enabled": bool(SHUTDOWN_ENABLE),
+        "shutdown_at": state.get("shutdown_at"),
+        "i_peak": round(i_peak, 3),
+        "i_peak_src": i_peak_src,
         "ocv_cut": ocv_cut,
         "soc_cut": soc_cut,
         "i_typ": i_typ,
@@ -1890,11 +2037,17 @@ def details_lines(st):
         else:
             lines.append(f"Charger: {st['power']:.1f} W into pack + system draw (not yet measured)")
 
-    typ = "typical" if st["i_typ_known"] else "assumed"
-    lines.append(f"Scale: 0% = {st['cutoff_v']:.2f} V at {st['i_typ']:.2f} A {typ} "
-                 f"(OCV {st['ocv_cut']:.3f} V, {st['soc_cut']:.0f}% of the cells); "
-                 f"{st['native_pct']:.0f}% of the cells now")
-    usable = f"Usable: {st['usable_mah']:.0f} mAh to {st['cutoff_v']:.2f} V "
+    if st.get("shutdown_enabled"):
+        lines.append(f"Scale: 0% = shutdown at OCV {st['ocv_cut']:.3f} V ({st['cutoff_v']:.2f} V + "
+                     f"{st['i_peak']:.2f} A peak {st['i_peak_src']} × R + {SHUTDOWN_MARGIN_V * 1000:.0f} mV; "
+                     f"{st['soc_cut']:.0f}% of the cells); {st['native_pct']:.0f}% of the cells now")
+    else:
+        typ = "typical" if st["i_typ_known"] else "assumed"
+        lines.append(f"Scale: 0% = {st['cutoff_v']:.2f} V at {st['i_typ']:.2f} A {typ} "
+                     f"(OCV {st['ocv_cut']:.3f} V, {st['soc_cut']:.0f}% of the cells); "
+                     f"{st['native_pct']:.0f}% of the cells now")
+    usable = (f"Usable: {st['usable_mah']:.0f} mAh to the shutdown point "
+              if st.get("shutdown_enabled") else f"Usable: {st['usable_mah']:.0f} mAh to {st['cutoff_v']:.2f} V ")
     usable += (f"(learned, {st['usable_cycles']} cycles)" if st["usable_learned"]
                else "(estimated from the pack; learned from discharges to the cutoff)")
     if st["fsf_mah"] is not None:
@@ -1941,6 +2094,9 @@ def warnings(st):
         out.append("battery service not running: not learning")
     if st["stuck"] and not st["mis_scaled"]:
         out.append("BMC stuck: showing the charge count")
+    if is_num(st.get("shutdown_at")):
+        when = time.strftime("%H:%M", time.localtime(st["shutdown_at"]))
+        out.append(f"battery empty: powering off at {when} (sudo shutdown -c aborts)")
     if IGNORED_USER_KEYS:
         keys = ", ".join(sorted(set(IGNORED_USER_KEYS)))
         out.append(f"{keys} in {user_config_path()} ignored: set in {system_config_path()}")
@@ -2052,6 +2208,9 @@ def run_daemon(debug=False):
     if note:
         log(note)
     state.pop("clean_shutdown", None)
+    # A shutdown scheduled or started in the previous boot is over.
+    for k in ("shutdown_at", "shutdown_now", "sd_low_since"):
+        state.pop(k, None)
     save_state(state)
 
     flags = {"stop": False, "wake": False}
@@ -2078,8 +2237,17 @@ def run_daemon(debug=False):
         now = time.time()
         st = estimate(state, cal, now=now, debug=debug)
         kind = state.get("status_kind")
+        poweroff_now = False
         if st:
             cal_dirty = cal_dirty or st["cal_changed"]
+            if SHUTDOWN_ENABLE and not flags["stop"]:
+                action = check_shutdown(state, kind, st["ocv"], st["voltage"], now, st["ocv_cut"])
+                if action:
+                    for n in act_on_shutdown(state, cal, action, st, now):
+                        log(n)
+                    st["shutdown_at"] = state.get("shutdown_at")
+                    flags["wake"] = True  # persist at once
+                    poweroff_now = action == "now"
             write_json(status_path(), {"st": st})
             for n in st["notes"]:
                 if "logged" in n or "while not sampled" in n:
@@ -2097,6 +2265,10 @@ def run_daemon(debug=False):
                 cal_dirty = False
             last_persist, last_kind = now, kind
             flags["wake"] = False
+        if poweroff_now:
+            err = run_cmd(["systemctl", "poweroff"])
+            if err:
+                log(f"poweroff failed: {err}")
         if flags["stop"]:
             try:
                 os.remove(status_path())
