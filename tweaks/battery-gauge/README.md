@@ -288,7 +288,10 @@ full until the charger stops charging or the terminal falls
 
 **Usable capacity, learned across cycles.** The service counts the charge
 drawn since the last full charge (partial recharges count back
-down, and time powered off adds nothing). A discharge cycle is logged to
+down, and time powered off adds nothing). If the voltage estimate moved more
+than `CC_REANCHOR_PCT` (15 points) while nothing was sampling, e.g. the pack
+was charged while the device was off, the count is dropped until the next
+full charge rather than logging a cycle from a wrong starting point. A discharge cycle is logged to
 `cycles.jsonl` when it ends:
 
 | End | How it's detected | Usable capacity logged | Weight |
@@ -296,10 +299,11 @@ down, and time powered off adds nothing). A discharge cycle is logged to
 | Brownout at the cutoff | at the next start: the previous boot ended unclean while discharging, last voltage ≤ `CUTOFF_V + CUT_MARGIN_V` (3.35 V) | drawn since full + the unwritten tail (≤ 60 s) | 1 |
 | Clean low-battery shutdown | service stopped while discharging at ≤ 10% | drawn + what the voltage says was left | 0.5 |
 | Plug-in after a deep discharge | charging starts after ≥ `CYCLE_MIN_DEPTH_PCT` (50%) drawn since full | drawn + what the voltage says was left | depth × 0.5 |
+| The service's own shutdown | `SHUTDOWN_ENABLE` on and the shutdown point reached (see below) | drawn since full: it ends exactly at the 0% point | 1 |
 
 The usable capacity is the weighted mean of the last `USABLE_CYCLES` (10)
 discharges, after dropping any more than `USABLE_OUTLIER_FRAC` (20%) from their
-median. It's used once one brownout cycle, or a total weight of 1.5, is in.
+median. It's used once one weight-1 cycle, or a total weight of 1.5, is in.
 From then on the percentage is the count since full over that capacity, as
 long as it stays within `CC_REANCHOR_PCT` of the native figure. Before that the
 usable capacity is estimated from the pack capacity and the cutoff point.
@@ -312,6 +316,54 @@ give a different answer by 10 minutes or more, the tooltip shows that too:
 `~3h 40m left  (~2h 10m at this load)`.
 
 Not counted: draw during boot before the service starts (~30 s, ~10 mAh).
+
+### Low-battery shutdown (optional)
+
+By default whatever else is set up powers the device off when the battery
+runs low; on Debian that is upower, which goes by the BMC's percentage (5% by
+default). With a BMC that is mis-scaled or stuck that point moves around, and
+it has nothing to do with where the board actually browns out.
+
+With `SHUTDOWN_ENABLE=true` the service does it instead, by voltage. The board
+browns out when the terminal reaches `CUTOFF_V`, and a load of I pulls the
+terminal I × R below the open-circuit voltage, so the service powers off once
+the OCV has been at or below
+
+```
+OCV_sd = CUTOFF_V + I_peak * R + SHUTDOWN_MARGIN_V      (3.2 V + I_peak * R + 30 mV)
+```
+
+for `SHUTDOWN_HOLD_S` (30 s): the point where a load of `I_peak` would just
+reach the brownout. 0% on the display moves to that point, so the widget
+reads 0% when it happens.
+
+It works in two stages. Point uConsole-sleep's CPU governor at this gauge
+(below), and its low-battery governor (powersave below 15%) caps how much the
+system can draw near empty. `I_peak` is then the heaviest load seen at that
+stage: the highest 30-second average current below `SHUTDOWN_LOW_PCT` (15%),
+the maximum over the last five discharges. Until one exists it is
+`SHUTDOWN_PEAK_A` if set, else 2.0 A. Set `SHUTDOWN_PEAK_A` to a value you
+measured (powersave governor, all cores busy, on battery) to override it.
+
+When the point is reached the service logs the cycle (weight 1), then runs
+`shutdown -P +1`: a wall message, and one minute to save work. `sudo shutdown
+-c` aborts it, and plugging in the charger cancels it. A terminal at or below
+`CUTOFF_V + EMERGENCY_MARGIN_V` (3.25 V) on two consecutive samples powers off
+at once.
+
+To switch over:
+
+1. `/etc/uconsole-battery.conf`: `SHUTDOWN_ENABLE=true`, then
+   `sudo systemctl restart uconsole-battery`.
+2. `/etc/UPower/UPower.conf`: `CriticalPowerAction=Ignore` (needs
+   `AllowRiskyCriticalPowerAction=true`), then `sudo systemctl restart
+   upower`. upower's low-battery warnings stay; only its power-off goes.
+3. `/etc/uconsole-sleep/config`:
+   `CPU_BATTERY_PCT_CMD="/usr/local/bin/uconsole-battery --percent"`, then
+   `sudo systemctl restart sleep-cpu-governor`.
+
+If the service is not running, nothing powers the device off before the
+hardware brownout. The unit restarts it on failure.
 
 ### Bar text
 
@@ -526,6 +578,9 @@ overrides were applied.
 | `SAMPLE_S` / `PERSIST_S` | Service sampling interval and disk-write interval. Defaults `10` / `60`. |
 | `CUT_MARGIN_V` | How far above `CUTOFF_V` an unclean end still counts as a brownout at the cutoff. Default `0.15`. |
 | `CYCLE_MIN_DEPTH_PCT` / `USABLE_CYCLES` / `USABLE_OUTLIER_FRAC` | Usable-capacity learning: depth for a plug-in cycle, cycles averaged, outlier band. Defaults `50` / `10` / `0.2`. |
+| `SHUTDOWN_ENABLE` | The service powers off at the voltage shutdown point (see "Low-battery shutdown"); 0% moves there. Default `false`. |
+| `SHUTDOWN_PEAK_A` / `SHUTDOWN_PEAK_FALLBACK_A` / `SHUTDOWN_LOW_PCT` | Load the shutdown point protects against: configured (A), else learned below `SHUTDOWN_LOW_PCT`, else the fallback. Defaults unset / `2.0` / `15`. |
+| `SHUTDOWN_MARGIN_V` / `SHUTDOWN_HOLD_S` / `SHUTDOWN_GRACE_MIN` / `EMERGENCY_MARGIN_V` | Margin above the brownout at `I_peak` (V), time below the point before acting (s), minutes of warning, terminal margin for an immediate power-off (V). Defaults `0.03` / `30` / `1` / `0.05`. |
 | `SYS_FROM_RAILS` / `SYS_RATIO_MIN_SAMPLES` | Live charger estimate from the CM5 rails; samples before the learned ratio is used. Defaults `true` / `10`. |
 
 The `OCV_CURVE` table (per-cell open-circuit voltage → SoC) is only editable in
